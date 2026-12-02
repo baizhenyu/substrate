@@ -476,10 +476,10 @@ func (s *AteWorkerService) teardownActor(ctx context.Context, id string, actorDi
 
 	var errs []error
 	if ra != nil {
-		// Close the kata-agent client kept open for stdout/stderr forwarding. This
-		// fails the forwarding goroutines' in-flight ReadStdout/ReadStderr calls, so
-		// they return io.EOF and exit (no goroutine leak). Guarded so a second
-		// teardown / a never-forwarded actor is a no-op.
+		// Close the kata-agent client kept open for stdout/stderr forwarding and
+		// the container exit watch. This fails their in-flight calls, so the
+		// goroutines exit (no goroutine leak). Guarded so a second teardown / a
+		// never-forwarded actor is a no-op.
 		s.actorsMu.Lock()
 		agent := ra.guestAgent
 		ra.guestAgent = nil

@@ -239,9 +239,9 @@ func (a *AgentClient) SignalProcess(ctx context.Context, containerID, execID str
 }
 
 // WaitProcess blocks until the identified guest process exits and returns its
-// exit status (mimics waitpid(2)). Used during graceful shutdown to confirm the
-// actor has stopped before ateworker tears the VM down. Mirrors
-// grpc.AgentService/WaitProcess.
+// exit status (mimics waitpid(2)). The graceful shutdown uses it to confirm the
+// actor has stopped before ateworker tears the VM down, and the container exit
+// watch uses it to read the exit code. Mirrors grpc.AgentService/WaitProcess.
 func (a *AgentClient) WaitProcess(ctx context.Context, containerID, execID string) (int32, error) {
 	resp := &agentpb.WaitProcessResponse{}
 	req := &agentpb.WaitProcessRequest{ContainerId: containerID, ExecId: execID}
@@ -253,10 +253,11 @@ func (a *AgentClient) WaitProcess(ctx context.Context, containerID, execID strin
 
 // ReadStdout reads up to max bytes from the container process's stdout. It is a
 // unary RPC (NOT a server stream): each call returns whatever bytes the agent has
-// buffered (up to max), so callers loop until it returns an error — the agent
-// returns an error/EOF-like status once the stream ends (container exit / connection
-// close). Mirrors grpc.AgentService/ReadStdout. The kata-agent keys the stream by
-// ExecId, which ateworker sets equal to ContainerId.
+// buffered (up to max), so callers loop until it returns no data or an error:
+// the agent returns no data once the stream ends, and an error once a wait has
+// collected the container's exit or the connection is closed. Mirrors
+// grpc.AgentService/ReadStdout. The kata-agent keys the stream by ExecId, which
+// ateworker sets equal to ContainerId.
 func (a *AgentClient) ReadStdout(ctx context.Context, containerID, execID string, max uint32) ([]byte, error) {
 	resp := &agentpb.ReadStreamResponse{}
 	req := &agentpb.ReadStreamRequest{ContainerId: containerID, ExecId: execID, Len: max}
@@ -267,7 +268,7 @@ func (a *AgentClient) ReadStdout(ctx context.Context, containerID, execID string
 }
 
 // ReadStderr reads up to max bytes from the container process's stderr. Same
-// semantics as ReadStdout (unary, loop-until-error). Mirrors
+// semantics as ReadStdout (unary, loop until no data or an error). Mirrors
 // grpc.AgentService/ReadStderr.
 func (a *AgentClient) ReadStderr(ctx context.Context, containerID, execID string, max uint32) ([]byte, error) {
 	resp := &agentpb.ReadStreamResponse{}
@@ -305,8 +306,8 @@ func (a *AgentClient) StatsContainer(ctx context.Context, containerID string) (*
 // StreamReader adapts the agent's repeated ReadStdout/ReadStderr unary calls into
 // an io.Reader, so the consumer can pump the container's output through the shared
 // actorlog forwarder like any other stream. Each Read issues one RPC with Len set
-// to len(p); on RPC error (the agent signals EOF/container-exit via an error
-// status) it returns io.EOF so the consuming goroutine terminates cleanly. The
+// to len(p); on an empty reply (the end of the stream) or an RPC error it
+// returns io.EOF so the consuming goroutine terminates cleanly. The
 // reader stops when its context is cancelled OR the underlying ttrpc connection is
 // closed (both surface as RPC errors), so it never outlives the AgentClient.
 type StreamReader struct {
@@ -326,7 +327,8 @@ func NewStdioReader(ctx context.Context, ac *AgentClient, containerID, execID st
 
 // Read issues a single ReadStdout/ReadStderr RPC for up to len(p) bytes, copying
 // the returned data into p. It returns io.EOF on any RPC error so the consumer
-// stops cleanly when the container exits or the connection closes.
+// stops cleanly when the container exits or the connection closes. The agent
+// returns no data at the end of the stream, which is also io.EOF.
 func (r *StreamReader) Read(p []byte) (int, error) {
 	var (
 		data []byte
@@ -337,7 +339,7 @@ func (r *StreamReader) Read(p []byte) (int, error) {
 	} else {
 		data, err = r.ac.ReadStdout(r.ctx, r.containerID, r.execID, uint32(len(p)))
 	}
-	if err != nil {
+	if err != nil || len(data) == 0 {
 		return 0, io.EOF
 	}
 	n := copy(p, data)

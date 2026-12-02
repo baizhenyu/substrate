@@ -98,14 +98,14 @@ type runningActor struct {
 	// there is no delta to overlay onto restoreSourceDir.
 	snapshotIsSelfContained bool
 
-	// guestAgent is the kata-agent ttrpc client retained past boot. Two things
+	// guestAgent is the kata-agent ttrpc client retained past boot. Three things
 	// share it: the stdout/stderr forwarding goroutines (they pump the
 	// container's output via ReadStdout/ReadStderr on this connection for the
-	// actor's lifetime) and GetWorkloadStats (via the hosted actor's guest
-	// stats target, which points at this same client). It is NOT closed when
-	// RunWorkload / RestoreWorkload return — teardownActor closes it, which
-	// makes the in-flight ReadStdout/ReadStderr calls fail and the forwarding
-	// goroutines exit (io.EOF). Both boot and restore fail if they cannot dial
+	// actor's lifetime), the container exit watch, and GetWorkloadStats (via
+	// the hosted actor's guest stats target, which points at this same
+	// client). It is NOT closed when RunWorkload / RestoreWorkload return —
+	// teardownActor closes it, which makes the in-flight calls fail and those
+	// goroutines exit. Both boot and restore fail if they cannot dial
 	// the agent, so a running actor always has one; nil only once teardown has
 	// closed it.
 	guestAgent *kata.AgentClient
@@ -620,13 +620,14 @@ func (s *AteWorkerService) coldBootActor(ctx context.Context, p actorBootParams)
 	s.setRunningVM(actorUID, ra)
 	go s.watchVM(p.attribution(), p.actorDirs, ra)
 
-	// Forward each container's stdout/stderr into the pod logs, keyed by the
-	// container id (see StartRootfsContainer). The goroutines read over ac for
-	// the actor's lifetime and exit (io.EOF) when teardownActor closes ac.
+	// Forward each container's stdout/stderr into the pod logs and watch for
+	// its exit, keyed by the container id (see StartRootfsContainer). The
+	// goroutines call ac for the actor's lifetime and end when teardownActor
+	// closes ac.
 	workloadIDs := make([]string, 0, len(ctrs))
 	attribution := p.actorAttribution()
 	for _, c := range ctrs {
-		s.startActorLogForwarding(ac, attribution, c.id, c.name)
+		s.watchContainer(ac, attribution, c.id, c.name)
 		workloadIDs = append(workloadIDs, c.id)
 	}
 
@@ -923,25 +924,6 @@ func (s *AteWorkerService) startRootfsContainer(ctx context.Context, ac *kata.Ag
 		return fmt.Errorf("while starting rootfs container %q: %w", c.name, err)
 	}
 	return nil
-}
-
-// startActorLogForwarding spawns two goroutines that pump the actor container's
-// stdout and stderr (read over the kata-agent ttrpc client ac via repeated
-// ReadStdout/ReadStderr) through the shared actorlog forwarder, which annotates
-// each line with the actor's ate.dev/* labels and writes it to the pod's stdout.
-//
-// The streams are keyed by streamID == the kata containerID==execID (the overlay
-// workload id); lines are tagged with actorName + containerName
-// (ate.actor.container.name) so a multi-container actor demultiplexes.
-// The reader contexts are context.Background() — the goroutines are NOT bound to the
-// RPC that started them; they terminate when ac is closed (by teardownActor), which
-// makes the in-flight ReadStdout/ReadStderr fail and the StreamReader return io.EOF,
-// ending WrapContainerLogs. This keeps the agent connection (which ttrpc allows
-// concurrent Calls on) alive for forwarding while guaranteeing no goroutine outlives
-// the connection.
-func (s *AteWorkerService) startActorLogForwarding(ac *kata.AgentClient, a resources.ActorAttribution, streamID, containerName string) {
-	go s.actorLogger.WrapContainerLogs(kata.NewStdioReader(context.Background(), ac, streamID, streamID, false), a, containerName)
-	go s.actorLogger.WrapContainerLogs(kata.NewStdioReader(context.Background(), ac, streamID, streamID, true), a, containerName)
 }
 
 // errGuestStopped reports that the micro-VM stopped before the kata-agent

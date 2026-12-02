@@ -20,10 +20,12 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io"
 	"net"
 	"path/filepath"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -173,5 +175,40 @@ func TestStartRootfsContainerClosesStdin(t *testing.T) {
 				t.Errorf("CloseStdin got container %q exec %q, want both %q", closeReq.GetContainerId(), closeReq.GetExecId(), "c1")
 			}
 		})
+	}
+}
+
+// TestStreamReaderEnds pins the two ways a container stream ends: the agent
+// returns no data at the end of the stream, or the call fails.
+func TestStreamReaderEnds(t *testing.T) {
+	// The agent returns the data, then no data for each later call.
+	var calls atomic.Int32
+	ac := serveFakeAgent(t, map[string]ttrpc.Method{
+		"ReadStdout": func(ctx context.Context, unmarshal func(any) error) (any, error) {
+			if err := unmarshal(&agentpb.ReadStreamRequest{}); err != nil {
+				return nil, err
+			}
+			if calls.Add(1) == 1 {
+				return &agentpb.ReadStreamResponse{Data: []byte("last line\n")}, nil
+			}
+			return &agentpb.ReadStreamResponse{}, nil
+		},
+		"ReadStderr": func(context.Context, func(any) error) (any, error) {
+			return nil, errors.New("InvalidExecId")
+		},
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	got, err := io.ReadAll(NewStdioReader(ctx, ac, "c1", "c1", false))
+	if err != nil || string(got) != "last line\n" {
+		t.Errorf("stdout = %q, %v, want the data and then the end of the stream", got, err)
+	}
+	if got := calls.Load(); got != 2 {
+		t.Errorf("ReadStdout calls = %d, want 2: the reader stops at the first empty reply", got)
+	}
+	got, err = io.ReadAll(NewStdioReader(ctx, ac, "c1", "c1", true))
+	if err != nil || len(got) != 0 {
+		t.Errorf("stderr = %q, %v, want the end of the stream at once", got, err)
 	}
 }

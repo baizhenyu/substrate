@@ -532,12 +532,12 @@ func (s *AteWorkerService) restoreMemoryFidelity(ctx context.Context, p actorBoo
 		guestAgent:  guestAC,
 	}
 
-	// Re-attach stdout/stderr forwarding for each container over the agent
-	// connection dialed after resume: the restored guest's containers are alive, so
-	// ReadStdout/ReadStderr pick up where they left off.
+	// Re-attach stdout/stderr forwarding and the exit watch for each container
+	// over the agent connection dialed after resume: ReadStdout/ReadStderr pick
+	// up where they left off for a container that still runs.
 	attribution := p.actorAttribution()
 	for _, c := range ctrs {
-		s.startActorLogForwarding(guestAC, attribution, c.id, c.name)
+		s.watchContainer(guestAC, attribution, c.id, c.name)
 	}
 
 	if err := s.tunnel.ActivateIngress(p.attribution(), s.sandboxDialer(p.actorUID)); err != nil {
